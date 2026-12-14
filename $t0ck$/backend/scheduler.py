@@ -1,529 +1,499 @@
-import time
+import hashlib
 import logging
 import threading
-from datetime import datetime, timezone, timedelta
-import json
-import urllib.request
-import ssl
-import yfinance as yf
-import pandas as pd
-from database import (
-    save_signal, 
-    get_db_connection, 
-    save_politician_trade, 
-    get_active_politician_tickers,
-    prune_old_data,
-    save_stock_analysis,
-    get_sector_for_ticker
-)
-from gemini_client import analyze_sentiment
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
 
-# Configure logging
+import pandas as pd
+import yfinance as yf
+
+from database import (
+    compute_decayed_catalyst_scores,
+    compute_dual_horizon_intelligence,
+    get_active_politician_tickers,
+    get_db_connection,
+    get_iv_52w_bounds,
+    get_macro_state,
+    get_sector_for_ticker,
+    maintenance_cleanup,
+    save_catalyst_event,
+    save_iv_snapshot,
+    save_macro_state,
+    save_politician_trade,
+    save_signal,
+    save_stock_analysis,
+)
+from gemini_client import extract_catalysts_batch
+from market_intel import (
+    analyze_real_option_chain,
+    compute_earnings_intelligence,
+    compute_insider_activity,
+    compute_volume_and_sector_metrics,
+    fetch_google_news_rss,
+    fetch_macro_regime_snapshot,
+    fetch_sec_8k_and_insiders,
+    filter_and_deduplicate_news,
+    safe_http_get,
+    validate_ticker,
+)
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Fallback base tickers to always track
+# Core watchlist tracked across AI, Semis, Energy/Power, Finance, Healthcare & Industrials
 DEFAULT_TICKERS = [
-    # Baseline & AI Giants
     "AAPL", "TSLA", "MSFT", "NVDA", "GOOGL", "META", "AMZN",
-    # Data Centers & AI Infrastructure
     "AVGO", "SMCI", "ANET", "VRT",
-    # Nuclear Energy & AI Power
     "SMR", "OKLO", "CEG", "VST",
-    # Crypto & Finance
     "MSTR", "COIN", "JPM", "GS", "BAC", "BTC-USD", "ETH-USD",
-    # Healthcare & Biotech
     "LLY", "UNH",
-    # Energy, Retail & Industrials
-    "XOM", "CVX", "WMT", "CAT"
+    "XOM", "CVX", "WMT", "CAT",
 ]
 
-def get_tracked_tickers() -> list:
-    """Combines default tickers with the most active tickers traded by politicians."""
+
+def get_tracked_tickers() -> List[str]:
+    """Combines default watchlist with the most actively bought Congressional tickers."""
     try:
-        active = get_active_politician_tickers(limit=10)
+        active = get_active_politician_tickers(limit=8)
         tickers = list(DEFAULT_TICKERS)
         for t in active:
             if t not in tickers:
                 tickers.append(t)
         return tickers
-    except Exception as e:
-        logger.error(f"Error fetching active politician tickers: {e}")
+    except Exception as exc:
+        logger.error("Error fetching active politician tickers: %s", exc)
         return DEFAULT_TICKERS
 
-def get_stock_price(ticker_symbol: str) -> float:
-    """Fetches the current price of a ticker with robust fallbacks."""
-    ticker = yf.Ticker(ticker_symbol)
-    try:
-        price = ticker.fast_info.get('lastPrice', None)
-        if price is not None:
-            return float(price)
-    except Exception as e:
-        logger.warning(f"Failed to fetch fast_info price for {ticker_symbol}: {e}")
-        
-    try:
-        hist = ticker.history(period="1d")
-        if not hist.empty:
-            return float(hist['Close'].iloc[-1])
-    except Exception as e:
-        logger.error(f"Failed to fetch history price for {ticker_symbol}: {e}")
-        
-    # Standard realistic default pricing for fallback
-    defaults = {"AAPL": 180.50, "TSLA": 175.20}
-    return defaults.get(ticker_symbol, 100.0)
 
-def fetch_and_process_news(ticker_symbol: str, current_price: float) -> int:
+def sync_macro_regime(force: bool = False) -> Dict[str, Any]:
     """
-    Fetches recent news for a ticker, filters out already parsed articles,
-    analyzes sentiment, and saves them to the database.
-    Returns the number of new articles processed.
+    Syncs the zero-key Macroeconomic & Policy Regime snapshot (FRED CSV + Fed RSS +
+    Federal Register + VIX/VIX3M/Treasury yields). Cached for 60 minutes unless forced.
     """
-    ticker = yf.Ticker(ticker_symbol)
-    try:
-        news_items = ticker.news
-    except Exception as e:
-        logger.error(f"Failed to fetch news for {ticker_symbol}: {e}")
-        return 0
-        
-    if not news_items:
-        logger.info(f"No news articles found for {ticker_symbol}.")
-        return 0
+    cached = get_macro_state()
+    if cached and not force:
+        try:
+            updated = datetime.fromisoformat(str(cached.get("updated_at", "")).replace("Z", "+00:00"))
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - updated) < timedelta(minutes=60):
+                return cached
+        except Exception:
+            pass
 
-    new_signals_count = 0
-    conn = get_db_connection()
-    try:
-        # Process up to 8 of the latest news items
-        for item in news_items[:8]:
-            try:
-                content = item.get("content", {})
-                headline = content.get("title", "").strip()
-                
-                if not headline:
-                    continue
+    logger.info("Syncing zero-key Macroeconomic & Policy Regime...")
+    snapshot = fetch_macro_regime_snapshot()
+    save_macro_state(snapshot)
+    return snapshot
 
-                # Standardize timestamp to ISO format
-                pub_date = content.get("pubDate") or content.get("displayTime")
-                if pub_date:
-                    # Keep it as is or parse if needed. ISO format is best.
-                    timestamp = pub_date
-                else:
-                    timestamp = datetime.now(timezone.utc).isoformat()
 
-                # Check if this headline already exists in database
-                cursor = conn.execute("SELECT 1 FROM signals WHERE headline = ?", (headline,))
-                if cursor.fetchone():
-                    # Already exists, skip
-                    continue
-
-                # This is a new headline, process with Gemini Flash API
-                logger.info(f"Analyzing new headline for {ticker_symbol}: {headline[:50]}...")
-                sentiment, explanation = analyze_sentiment(headline, ticker_symbol)
-                
-                # Save to SQLite
-                saved = save_signal(
-                    ticker=ticker_symbol,
-                    price=current_price,
-                    headline=headline,
-                    sentiment_score=sentiment,
-                    explanation=explanation,
-                    timestamp=timestamp
-                )
-                if saved:
-                    new_signals_count += 1
-                    logger.info(f"Successfully stored signal for {ticker_symbol}: {sentiment}")
-            except Exception as e:
-                logger.error(f"Error processing news item: {e}")
-                continue
-    finally:
-        conn.close()
-            
-    return new_signals_count
-
-def fetch_and_process_politician_trades() -> int:
-    """
-    Fetches the latest Congressional stock trades from the raw GitHub JSON,
-    filters them, and saves new ones to SQLite.
-    Returns the number of new transactions saved.
-    """
-    url = "https://raw.githubusercontent.com/kadoa-org/congress-trading-monitor/main/public/data/trades.json"
-    logger.info("Fetching Congressional stock disclosures...")
-    try:
-        req = urllib.request.Request(
-            url,
-            headers={'User-Agent': 'Mozilla/5.0'}
-        )
-        context = ssl._create_unverified_context()
-        with urllib.request.urlopen(req, context=context) as response:
-            raw_data = response.read()
-            trades = json.loads(raw_data.decode('utf-8'))
-    except Exception as e:
-        logger.error(f"Failed to fetch Congressional stock trades: {e}")
-        return 0
-
-    new_trades_count = 0
-    # Process the latest 200 trades (to keep it fast and responsive)
-    # The JSON is sorted descending by transaction/filing date
-    for trade in trades[:200]:
-        # We only save if there is a ticker symbol
-        ticker = trade.get("ticker")
-        if not ticker or not isinstance(ticker, str) or not ticker.isalnum():
-            continue
-            
-        # Clean up ticker
-        trade["ticker"] = ticker.upper().strip()
-        
-        # Save to database
-        saved = save_politician_trade(trade)
-        if saved:
-            new_trades_count += 1
-            
-    # Run database pruning to ensure strict compliance with the 4-day maximum limit
-    prune_old_data()
-    logger.info(f"Congressional trades updated. Added {new_trades_count} new trades.")
-    return new_trades_count
-
-def calculate_rsi(prices_series: pd.Series, period: int = 14) -> float:
-    """Calculates the Relative Strength Index (RSI) using Wilder's smoothed method."""
+def calculate_rsi(prices_series: pd.Series, period: int = 14) -> Optional[float]:
+    """Calculates Wilder's smoothed 14-day RSI."""
     if len(prices_series) <= period:
         return None
     try:
         delta = prices_series.diff()
         gain = delta.clip(lower=0)
         loss = -delta.clip(upper=0)
-        
         avg_gain = gain.ewm(com=period - 1, adjust=False).mean()
         avg_loss = loss.ewm(com=period - 1, adjust=False).mean()
-        
         rs = avg_gain / avg_loss
-        rsi = 100 - (100 / (1 + rs))
+        rsi = 100.0 - (100.0 / (1.0 + rs))
         val = rsi.iloc[-1]
-        return float(val) if not pd.isna(val) else None
-    except Exception as e:
-        logger.error(f"Error calculating RSI: {e}")
+        return round(float(val), 2) if not pd.isna(val) else None
+    except Exception as exc:
+        logger.error("Error calculating RSI: %s", exc)
         return None
 
+
 def get_ticker_trade_and_sentiment_stats(ticker: str) -> tuple:
-    """Retrieves buy_count, sell_count, and avg_sentiment from the database for a ticker."""
+    """Retrieves buy_count, sell_count, and filtered catalyst sentiment for a ticker."""
     conn = get_db_connection()
     try:
-        # 60-day threshold for politician trades
         threshold_date = (datetime.now() - timedelta(days=60)).strftime("%Y-%m-%d")
-        cursor = conn.execute(
+        row = conn.execute(
             """
-            SELECT 
+            SELECT
                 SUM(CASE WHEN transaction_type = 'Purchase' THEN 1 ELSE 0 END) as buy_count,
                 SUM(CASE WHEN transaction_type LIKE 'Sale%' THEN 1 ELSE 0 END) as sell_count
             FROM politician_trades
             WHERE ticker = ? AND transaction_date >= ?
             """,
-            (ticker, threshold_date)
-        )
-        row = cursor.fetchone()
-        buy_count = row[0] if row and row[0] is not None else 0
-        sell_count = row[1] if row and row[1] is not None else 0
-        
-        # Avg sentiment from signals
-        cursor = conn.execute(
-            "SELECT AVG(sentiment_score) FROM signals WHERE ticker = ?",
-            (ticker,)
-        )
-        row = cursor.fetchone()
-        avg_sentiment = row[0] if row and row[0] is not None else 0.0
-        
-        return buy_count, sell_count, avg_sentiment
-    except Exception as e:
-        logger.error(f"Error fetching ticker database stats for {ticker}: {e}")
+            (ticker, threshold_date),
+        ).fetchone()
+        buy_count = int(row[0] or 0) if row else 0
+        sell_count = int(row[1] or 0) if row else 0
+
+        # Prefer filtered catalyst sentiment; fall back to legacy signals table
+        cat_row = conn.execute(
+            "SELECT AVG(sentiment_score) FROM catalyst_events WHERE ticker = ?",
+            (ticker,),
+        ).fetchone()
+        avg_sentiment = float(cat_row[0]) if (cat_row and cat_row[0] is not None) else None
+        if avg_sentiment is None:
+            sig_row = conn.execute(
+                "SELECT AVG(sentiment_score) FROM signals WHERE ticker = ?",
+                (ticker,),
+            ).fetchone()
+            avg_sentiment = float(sig_row[0]) if (sig_row and sig_row[0] is not None) else 0.0
+
+        return buy_count, sell_count, round(avg_sentiment, 3)
+    except Exception as exc:
+        logger.error("Error fetching ticker stats for %s: %s", ticker, exc)
         return 0, 0, 0.0
     finally:
         conn.close()
 
-def compute_synthesis_signal(buy_count: int, sell_count: int, avg_news_sentiment: float, rsi: float, price: float, sma_50: float, sma_200: float, peg_ratio: float, pe_ratio: float = None, ticker: str = None) -> str:
-    """Computes a quantitative weighted synthesis recommendation signal."""
-    # 1. Political score
-    net_buys = buy_count - sell_count
-    # Limit extreme outliers from single stocks
-    political_score = max(min(0.5 * net_buys, 2.0), -2.0)
-    
-    # 2. Sentiment score
-    sentiment_score = 2.0 * avg_news_sentiment
-    
-    # 3. Technical score
-    technical_score = 0.0
-    if rsi is not None:
-        if rsi < 25:
-            technical_score += 2.0  # Extremely oversold (highly bullish reversal potential)
-        elif rsi < 35:
-            technical_score += 1.0  # Oversold (bullish)
-        elif rsi > 75:
-            technical_score -= 2.0  # Extremely overbought (highly bearish pullback potential)
-        elif rsi > 65:
-            technical_score -= 1.0  # Overbought (bearish)
-            
-    if price and sma_50 and sma_200:
-        if sma_50 > sma_200:
-            # Bullish Golden Cross structural trend
-            technical_score += 0.5
-            if price > sma_50:
-                technical_score += 1.0  # Above 50 SMA (short-term uptrend)
-        else:
-            # Bearish Death Cross structural trend
-            technical_score -= 0.5
-            if price < sma_50:
-                technical_score -= 1.0  # Below 50 SMA (short-term downtrend)
-            
-    # 4. Fundamental valuation score (PEG & P/E Ratios)
-    fundamental_score = 0.0
-    if peg_ratio is not None:
-        if 0.0 < peg_ratio < 1.0:
-            fundamental_score += 1.5  # Undervalued relative to growth (bullish)
-        elif 1.0 <= peg_ratio < 1.5:
-            fundamental_score += 0.5  # Fairly valued relative to growth
-        elif peg_ratio > 2.0:
-            fundamental_score -= 1.5  # Overvalued relative to growth (bearish)
-            
-    if pe_ratio is not None and ticker:
-        sector = get_sector_for_ticker(ticker)
-        pe_benchmarks = {
-            "Technology": 30.0,
-            "Financial Services": 16.0,
-            "Energy": 18.0,
-            "Healthcare": 22.0,
-            "Industrials": 20.0,
-            "Consumer Cyclical": 22.0,
-            "Consumer Defensive": 18.0,
-            "Communication Services": 22.0,
-            "Real Estate": 20.0,
-            "Cryptocurrency": 35.0,
-            "Other": 20.0
-        }
-        benchmark = pe_benchmarks.get(sector, 20.0)
-        if pe_ratio <= 0.0:
-            pass
-        elif pe_ratio < benchmark * 0.7:
-            fundamental_score += 1.0  # Significantly undervalued relative to sector
-        elif pe_ratio < benchmark:
-            fundamental_score += 0.5  # Moderately undervalued relative to sector
-        elif pe_ratio > benchmark * 1.5:
-            fundamental_score -= 1.0  # Overvalued relative to sector
-            
-    total_score = political_score + sentiment_score + technical_score + fundamental_score
-    
-    if total_score >= 1.75:
-        return "Strong Buy"
-    elif total_score >= 0.75:
-        return "Buy"
-    elif total_score <= -1.75:
-        return "Strong Sell"
-    elif total_score <= -0.75:
-        return "Sell"
-    else:
-        return "Hold"
 
-def run_update_cycle() -> dict:
-    """Runs a single manual update cycle for dynamic tickers and returns stats."""
-    start_time = time.time()
-    results = {}
-    total_new = 0
-    
-    tickers = get_tracked_tickers()
-    logger.info(f"Running update cycle for tickers: {tickers}")
-    
-    for ticker in tickers:
-        price = get_stock_price(ticker)
-        new_count = fetch_and_process_news(ticker, price)
-        total_new += new_count
-        
-        # Perform technical and fundamental analysis
-        try:
-            t = yf.Ticker(ticker)
-            # Fetch 6 months of daily candles
-            hist = t.history(period="1y")
-            rsi = None
-            sma_50 = None
-            sma_200 = None
-            
-            if not hist.empty and len(hist) >= 50:
-                close_prices = hist['Close']
-                rsi = calculate_rsi(close_prices)
-                sma_50 = float(close_prices.rolling(window=50).mean().iloc[-1])
-                if len(hist) >= 200:
-                    sma_200 = float(close_prices.rolling(window=200).mean().iloc[-1])
-                    
-            # Fetch fundamental stats from yfinance info dictionary
-            info = t.info
-            peg_ratio = info.get("pegRatio")
-            pe_ratio = info.get("trailingPE")
-            
-            if peg_ratio is not None:
-                peg_ratio = float(peg_ratio)
-            if pe_ratio is not None:
-                pe_ratio = float(pe_ratio)
-                
-            # Fetch trade and sentiment stats from database
-            buy_count, sell_count, avg_sentiment = get_ticker_trade_and_sentiment_stats(ticker)
-            
-            # Compute quantitative synthesis signal
-            recommendation = compute_synthesis_signal(
-                buy_count=buy_count,
-                sell_count=sell_count,
-                avg_news_sentiment=avg_sentiment,
-                rsi=rsi,
-                price=price,
-                sma_50=sma_50,
-                sma_200=sma_200,
-                peg_ratio=peg_ratio,
-                pe_ratio=pe_ratio,
-                ticker=ticker
-            )
-            
-            # Save analysis results to database
-            save_stock_analysis(
-                ticker=ticker,
-                price=price,
-                rsi=rsi,
-                sma_50=sma_50,
-                sma_200=sma_200,
-                peg_ratio=peg_ratio,
-                pe_ratio=pe_ratio,
-                recommendation=recommendation
-            )
-            logger.info(f"Analyzed {ticker}: Price={price}, RSI={rsi}, PEG={peg_ratio}, Signal={recommendation}")
-            
-        except Exception as e:
-            logger.error(f"Failed to perform analysis for {ticker}: {e}")
-            
-        results[ticker] = {
-            "price": price,
-            "new_articles": new_count
-        }
-        
-    duration = time.time() - start_time
-    logger.info(f"Update cycle completed in {duration:.2f}s. New signals added: {total_new}")
-    prune_old_data()
-    return {
-        "status": "success",
-        "new_records": total_new,
-        "ticker_data": results,
-        "timestamp": datetime.now(timezone.utc).isoformat()
-    }
+def _ingest_filtered_catalysts(
+    ticker_obj: yf.Ticker,
+    ticker_symbol: str,
+    company_name: str,
+    current_price: float,
+    sec_intel: Dict[str, Any],
+    include_google_rss: bool = True,
+    is_on_demand: bool = False,
+) -> int:
+    """
+    Collects multi-source news + SEC Form 8-K filings, runs Stages 1-4 of the noise filter,
+    drops clickbait/duplicates BEFORE storing, and persists only high-materiality catalysts.
+    """
+    raw_items: List[Dict[str, Any]] = []
 
-def analyze_ticker_on_demand(ticker_symbol: str) -> dict:
+    # 1. SEC Form 8-K & Schedule 13D (Tier-1 primary source)
+    for f8k in sec_intel.get("filings_8k", []):
+        raw_items.append({
+            "headline": f8k["headline"],
+            "summary": f"SEC {f8k['form']} items: {', '.join(f8k.get('items', []))}",
+            "source": f"SEC EDGAR {f8k['form']}",
+            "published_at": f"{f8k['filed_date']}T16:00:00+00:00",
+            "materiality": f8k.get("materiality", 0.8),
+        })
+
+    # 2. Yahoo Finance news
+    try:
+        yf_news = ticker_obj.news or []
+        for item in yf_news[:8]:
+            content = item.get("content", {}) if isinstance(item, dict) else {}
+            headline = (content.get("title") or item.get("title") or "").strip()
+            provider = (content.get("provider", {}) or {}).get("displayName") or "Yahoo Finance"
+            summary = (content.get("summary") or "").strip()
+            pub_date = content.get("pubDate") or content.get("displayTime") or datetime.now(timezone.utc).isoformat()
+            if headline:
+                raw_items.append({
+                    "headline": headline,
+                    "summary": summary,
+                    "source": provider,
+                    "published_at": pub_date,
+                })
+    except Exception as exc:
+        logger.debug("Yahoo news fetch error for %s: %s", ticker_symbol, exc)
+
+    # 3. Google News RSS (leadership, CEO quotes, guidance, lawsuits)
+    if include_google_rss and "-" not in ticker_symbol:
+        raw_items.extend(fetch_google_news_rss(ticker_symbol, company_name=company_name, limit=5))
+
+    # Stages 1-3: Drop clickbait, deduplicate syndications, score source authority
+    clusters = filter_and_deduplicate_news(raw_items, ticker_symbol, company_name=company_name)
+    if not clusters:
+        return 0
+
+    # Skip clusters already stored in catalyst_events (zero redundant Gemini calls!)
+    conn = get_db_connection()
+    try:
+        existing_ids = {
+            row[0]
+            for row in conn.execute(
+                "SELECT cluster_id FROM catalyst_events WHERE ticker = ?",
+                (ticker_symbol,),
+            ).fetchall()
+        }
+    finally:
+        conn.close()
+
+    new_clusters = [c for c in clusters if c["cluster_id"] not in existing_ids]
+    if not new_clusters:
+        return 0
+
+    # Stage 4: Smart, gated Gemini extraction (ONLY called for ambiguous Tier-1/2 items!)
+    extracted_map = extract_catalysts_batch(new_clusters, ticker_symbol, is_on_demand=is_on_demand)
+
+    saved_count = 0
+    for c in new_clusters:
+        cid = c["cluster_id"]
+        ext = extracted_map.get(cid)
+        if not ext:
+            continue
+
+        merged = {**c, **ext}
+        if save_catalyst_event(merged):
+            saved_count += 1
+            # Also feed high-materiality signals into legacy `signals` table for backward compatibility
+            save_signal(
+                ticker=ticker_symbol,
+                price=current_price,
+                headline=merged["headline"],
+                sentiment_score=float(merged["sentiment_score"]),
+                explanation=f"[{merged.get('event_category', 'catalyst')}] {merged.get('rationale', '')}",
+                timestamp=merged["published_at"],
+            )
+
+    return saved_count
+
+
+def fetch_and_process_politician_trades() -> int:
     """
-    Fetches the stock price, runs news/sentiment parsing,
-    calculates RSI/SMAs/PEG/PE, computes synthesis signal,
-    caches it in stock_analysis, and returns the analysis data.
+    Fetches latest Congressional stock disclosures over TLS-verified HTTPS.
     """
-    ticker_symbol = ticker_symbol.upper().strip()
+    url = "https://raw.githubusercontent.com/kadoa-org/congress-trading-monitor/main/public/data/trades.json"
+    logger.info("Fetching Congressional stock disclosures...")
+    try:
+        resp = safe_http_get(url, timeout=15.0)
+        trades = resp.json()
+    except Exception as exc:
+        logger.error("Failed to fetch Congressional stock trades: %s", exc)
+        return 0
+
+    new_trades_count = 0
+    for trade in trades[:200]:
+        ticker = trade.get("ticker")
+        if not ticker or not isinstance(ticker, str) or not ticker.isalnum():
+            continue
+        trade["ticker"] = ticker.upper().strip()
+        if save_politician_trade(trade):
+            new_trades_count += 1
+
+    logger.info("Congressional trades updated. Added %d new trades.", new_trades_count)
+    return new_trades_count
+
+
+def analyze_ticker_comprehensive(
+    ticker_symbol: str,
+    macro_state: Optional[Dict[str, Any]] = None,
+    include_google_rss: bool = True,
+    is_on_demand: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """
+    Full Zero-Key Dual-Horizon Analysis for a single ticker:
+    - Price, Technicals (RSI, SMA50/200), RVOL, ATR%, HV20, Sector ETF Relative Strength
+    - Earnings Surprises, Growth Beat Delta, Days to Earnings, 30d Analyst Revisions, PEG/FCF/Leverage
+    - SEC Form 8-K & Schedule 13D + C-Suite Insider Activity
+    - 5-Stage Noise-Filtered News & Leadership Catalysts
+    - Real Option Chain Strategy (IV30, IV Rank, Expected Move, Liquidity Gate, Spread vs Single Leg)
+    """
+    ticker_symbol = validate_ticker(ticker_symbol)
     t = yf.Ticker(ticker_symbol)
-    
+
     price = None
     try:
-        price = t.fast_info.get('lastPrice', None)
-        if price is not None:
-            price = float(price)
+        p = t.fast_info.get("lastPrice", None)
+        if p is not None:
+            price = float(p)
     except Exception:
         pass
-        
+
     hist = None
     try:
         hist = t.history(period="1y")
-    except Exception as e:
-        logger.error(f"Failed to fetch history for on-demand ticker {ticker_symbol}: {e}")
-        
+    except Exception as exc:
+        logger.warning("History fetch failed for %s: %s", ticker_symbol, exc)
+
     if (price is None or price <= 0) and (hist is None or hist.empty):
         return None
-        
+
     if price is None or price <= 0:
-        if not hist.empty:
-            price = float(hist['Close'].iloc[-1])
-        else:
-            price = 100.0
-            
-    # Fetch news to populate signals
+        price = float(hist["Close"].iloc[-1])
+
+    info: Dict[str, Any] = {}
     try:
-        fetch_and_process_news(ticker_symbol, price)
-    except Exception as e:
-        logger.error(f"Failed to fetch news for on-demand ticker {ticker_symbol}: {e}")
-        
-    rsi = None
-    sma_50 = None
-    sma_200 = None
-    
+        info = t.info or {}
+    except Exception:
+        info = {}
+
+    company_name = str(info.get("shortName") or info.get("longName") or "")
+    sector = get_sector_for_ticker(ticker_symbol)
+
+    # Technical indicators
+    rsi = sma_50 = sma_200 = None
     if hist is not None and not hist.empty and len(hist) >= 50:
-        close_prices = hist['Close']
-        rsi = calculate_rsi(close_prices)
-        sma_50 = float(close_prices.rolling(window=50).mean().iloc[-1])
+        closes = hist["Close"]
+        rsi = calculate_rsi(closes)
+        sma_50 = round(float(closes.rolling(window=50).mean().iloc[-1]), 2)
         if len(hist) >= 200:
-            sma_200 = float(close_prices.rolling(window=200).mean().iloc[-1])
-            
-    peg_ratio = None
-    pe_ratio = None
-    try:
-        info = t.info
-        peg_ratio = info.get("pegRatio")
-        pe_ratio = info.get("trailingPE")
-        if peg_ratio is not None:
-            peg_ratio = float(peg_ratio)
-        if pe_ratio is not None:
-            pe_ratio = float(pe_ratio)
-    except Exception as e:
-        logger.error(f"Failed to fetch fundamental info for on-demand ticker {ticker_symbol}: {e}")
-        
-    buy_count, sell_count, avg_sentiment = get_ticker_trade_and_sentiment_stats(ticker_symbol)
-    
-    recommendation = compute_synthesis_signal(
+            sma_200 = round(float(closes.rolling(window=200).mean().iloc[-1]), 2)
+
+    # Volume, HV20, ATR% & Sector Relative Strength
+    vol_sector = compute_volume_and_sector_metrics(hist, sector=sector, info=info)
+
+    # Earnings Surprises, Growth Delta & Analyst Revisions
+    earnings = compute_earnings_intelligence(t, info)
+
+    # SEC Form 8-K / 13D + C-Suite Insider Activity
+    sec_intel = fetch_sec_8k_and_insiders(ticker_symbol, days_back=35)
+    insiders = compute_insider_activity(t, days_back=90)
+
+    # Multi-source filtered catalysts (drops clickbait/duplicates before DB insert; gates Gemini calls)
+    new_catalysts = _ingest_filtered_catalysts(
+        ticker_obj=t,
+        ticker_symbol=ticker_symbol,
+        company_name=company_name,
+        current_price=price,
+        sec_intel=sec_intel,
+        include_google_rss=include_google_rss,
+        is_on_demand=is_on_demand,
+    )
+
+    catalysts_summary = compute_decayed_catalyst_scores(ticker_symbol)
+    buy_count, sell_count, _ = get_ticker_trade_and_sentiment_stats(ticker_symbol)
+
+    pe_ratio = info.get("trailingPE") or info.get("forwardPE")
+    pe_ratio = round(float(pe_ratio), 2) if pe_ratio is not None else None
+    peg_ratio = earnings.get("computed_peg")
+    if peg_ratio is None and info.get("pegRatio") is not None:
+        try:
+            peg_ratio = round(float(info.get("pegRatio")), 2)
+        except Exception:
+            peg_ratio = None
+
+    macro = macro_state or get_macro_state() or {"regime": "Risk-On Expansion", "st_multiplier": 1.0, "lt_contrarian_bonus": 0.0}
+
+    # Decoupled Dual-Horizon Score & Quadrant Classification
+    intel = compute_dual_horizon_intelligence(
+        ticker=ticker_symbol,
+        sector=sector,
+        price=price,
+        rsi=rsi,
+        sma_50=sma_50,
+        sma_200=sma_200,
+        pe_ratio=pe_ratio,
+        peg_ratio=peg_ratio,
+        earnings=earnings,
+        sec_intel=sec_intel,
+        insiders=insiders,
+        vol_sector=vol_sector,
+        catalysts_summary=catalysts_summary,
+        macro_state=macro,
         buy_count=buy_count,
         sell_count=sell_count,
-        avg_news_sentiment=avg_sentiment,
-        rsi=rsi,
-        price=price,
-        sma_50=sma_50,
-        sma_200=sma_200,
-        peg_ratio=peg_ratio,
-        pe_ratio=pe_ratio,
-        ticker=ticker_symbol
     )
-    
+
+    # Real Option Chain Strategy (Black-Scholes Greeks, 45-90 DTE, 500+ OI, IV Rank Credit/Debit routing)
+    iv_bounds = get_iv_52w_bounds(ticker_symbol)
+    rf_rate = 0.042
+    try:
+        y10 = (macro.get("indicators") or {}).get("yield_10y")
+        if y10 and 0.5 <= float(y10) <= 15.0:
+            rf_rate = float(y10) / 100.0
+    except Exception:
+        pass
+
+    options_plan = analyze_real_option_chain(
+        ticker_obj=t,
+        ticker=ticker_symbol,
+        spot_price=price,
+        hv_20=vol_sector.get("hv_20"),
+        iv_rank_history=iv_bounds,
+        st_signal=intel["short_term_signal"],
+        days_to_earnings=earnings.get("days_to_earnings"),
+        macro_regime=macro.get("regime", "Risk-On Expansion"),
+        risk_free_rate=rf_rate,
+    )
+    save_iv_snapshot(ticker_symbol, iv_30=options_plan.get("iv_30"), hv_20=vol_sector.get("hv_20"))
+    intel["options_plan"] = options_plan
+    intel["new_catalysts_ingested"] = new_catalysts
+
     save_stock_analysis(
         ticker=ticker_symbol,
-        price=price,
+        price=round(price, 2),
         rsi=rsi,
         sma_50=sma_50,
         sma_200=sma_200,
         peg_ratio=peg_ratio,
         pe_ratio=pe_ratio,
-        recommendation=recommendation
+        recommendation=intel["overall_signal"],
+        intel_payload=intel,
     )
-    
-    # Read back from database to get correct structure
+
+    logger.info(
+        "Analyzed %s: Price=%.2f | ST=%.1f (%s) | LT=%.1f (%s) | Quadrant=%s | Opt=%s",
+        ticker_symbol,
+        price,
+        intel["short_term_score"],
+        intel["short_term_signal"],
+        intel["long_term_score"],
+        intel["long_term_signal"],
+        intel["quadrant"],
+        options_plan.get("strategy_name"),
+    )
+
     conn = get_db_connection()
     try:
-        cursor = conn.execute("SELECT * FROM stock_analysis WHERE ticker = ?", (ticker_symbol,))
-        row = cursor.fetchone()
+        row = conn.execute("SELECT * FROM stock_analysis WHERE ticker = ?", (ticker_symbol,)).fetchone()
         if row:
             return dict(row)
     finally:
         conn.close()
-        
+    return None
+
+
+def analyze_ticker_on_demand(ticker_symbol: str) -> Optional[Dict[str, Any]]:
+    """On-demand analysis entry point for user search queries."""
+    macro = sync_macro_regime(force=False)
+    return analyze_ticker_comprehensive(
+        ticker_symbol, macro_state=macro, include_google_rss=True, is_on_demand=True
+    )
+
+
+def run_update_cycle() -> Dict[str, Any]:
+    """Runs a full zero-key refresh cycle (macro + tracked universe) and compacts SQLite."""
+    start_time = time.time()
+    macro = sync_macro_regime(force=True)
+    tickers = get_tracked_tickers()
+    logger.info("Running Zero-Key Dual-Horizon update cycle for %d tickers...", len(tickers))
+
+    results: Dict[str, Any] = {}
+    total_new_catalysts = 0
+
+    for ticker in tickers:
+        try:
+            row = analyze_ticker_comprehensive(ticker, macro_state=macro, include_google_rss=True)
+            if row:
+                results[ticker] = {
+                    "price": row.get("price"),
+                    "recommendation": row.get("recommendation"),
+                }
+                total_new_catalysts += 1
+        except Exception as exc:
+            logger.error("Update failed for %s: %s", ticker, exc)
+
+    db_stats = maintenance_cleanup()
+    duration = time.time() - start_time
+    logger.info(
+        "Update cycle finished in %.1fs | DB size: %.1f KB | Macro Regime: %s",
+        duration,
+        db_stats.get("total_kb", 0.0),
+        macro.get("regime"),
+    )
+
     return {
-        "ticker": ticker_symbol,
-        "price": price,
-        "rsi": rsi,
-        "sma_50": sma_50,
-        "sma_200": sma_200,
-        "peg_ratio": peg_ratio,
-        "pe_ratio": pe_ratio,
-        "recommendation": recommendation,
-        "last_updated": datetime.now().isoformat()
+        "status": "success",
+        "new_records": total_new_catalysts,
+        "macro_regime": macro.get("regime"),
+        "db_stats": db_stats,
+        "ticker_data": results,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
+
 class BackgroundScheduler:
-    """Manages the background loop running every 10 minutes and updating politician trades."""
+    """Runs an initial lite startup sync in the background without blocking server boot."""
+
     def __init__(self, interval_seconds: int = 600):
         self.interval = interval_seconds
         self.running = False
         self.thread = None
-        
+
     def start(self):
         if self.running:
             return
@@ -531,23 +501,23 @@ class BackgroundScheduler:
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
         logger.info("Background scheduler started successfully.")
-        
+
     def stop(self):
         self.running = False
         logger.info("Background scheduler stopping...")
 
     def _loop(self):
-        # Run initial update cycles on startup
         try:
-            logger.info("Running initial database sync on startup.")
+            logger.info("Running initial startup macro & disclosures sync...")
+            sync_macro_regime(force=False)
             fetch_and_process_politician_trades()
-            run_update_cycle()
-        except Exception as e:
-            logger.error(f"Error during initial startup sync: {e}")
-            
-        # No periodic auto-sync. Updates are only triggered manually via the UI.
+            maintenance_cleanup()
+        except Exception as exc:
+            logger.error("Error during initial startup sync: %s", exc)
+
+        # Manual refresh keeps free API/CPU usage minimal
         while self.running:
             time.sleep(1)
 
-# Global scheduler instance
+
 scheduler = BackgroundScheduler()

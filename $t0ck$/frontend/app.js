@@ -121,7 +121,7 @@ function StockAnalysisDrawerContent({ stock: initialStock, formatFloat, getSigna
         
         if (json.status === "success" && json.data && json.data.length > 0) {
           if (chartContainerRef.current) {
-            chartContainerRef.current.innerHTML = "";
+            chartContainerRef.current.replaceChildren();
             
             chartInstance = LightweightCharts.createChart(chartContainerRef.current, {
               width: chartContainerRef.current.clientWidth || 600,
@@ -298,10 +298,83 @@ function StockAnalysisDrawerContent({ stock: initialStock, formatFloat, getSigna
                 {stock.avg_news_sentiment > 0 ? "+" : ""}{formatFloat(stock.avg_news_sentiment)}
               </strong>
             </div>
+            {stock.quadrant && (
+              <div className="indicator-row">
+                <span>Horizon Quadrant:</span>
+                <strong>{stock.quadrant}</strong>
+              </div>
+            )}
+            {stock.vol_sector && stock.vol_sector.rvol_20d !== null && stock.vol_sector.rvol_20d !== undefined && (
+              <div className="indicator-row">
+                <span>Relative Vol (20d):</span>
+                <strong>{formatFloat(stock.vol_sector.rvol_20d, 2)}x</strong>
+              </div>
+            )}
           </div>
+
+          {stock.earnings && (
+            <div className="indicator-card">
+              <h4>Earnings & Growth Beat</h4>
+              <div className="indicator-row">
+                <span>Last EPS Surprise:</span>
+                <strong className={(stock.earnings.last_eps_surprise_pct || 0) >= 0 ? "trend-up" : "trend-down"}>
+                  {stock.earnings.last_eps_surprise_pct !== null && stock.earnings.last_eps_surprise_pct !== undefined
+                    ? `${stock.earnings.last_eps_surprise_pct > 0 ? "+" : ""}${formatFloat(stock.earnings.last_eps_surprise_pct, 1)}%`
+                    : "N/A"}
+                </strong>
+              </div>
+              <div className="indicator-row">
+                <span>4Q Beat Rate:</span>
+                <strong>
+                  {stock.earnings.eps_quarters_checked > 0
+                    ? `${stock.earnings.eps_beat_count_4q}/${stock.earnings.eps_quarters_checked}`
+                    : "N/A"}
+                </strong>
+              </div>
+              <div className="indicator-row">
+                <span>Rev Growth vs Est:</span>
+                <strong>
+                  {stock.earnings.actual_rev_yoy_pct !== null && stock.earnings.actual_rev_yoy_pct !== undefined
+                    ? `${formatFloat(stock.earnings.actual_rev_yoy_pct, 1)}%`
+                    : "N/A"}
+                  {stock.earnings.rev_growth_delta_pp !== null && stock.earnings.rev_growth_delta_pp !== undefined
+                    ? ` (${stock.earnings.rev_growth_delta_pp > 0 ? "+" : ""}${formatFloat(stock.earnings.rev_growth_delta_pp, 1)}pp)`
+                    : ""}
+                </strong>
+              </div>
+              <div className="indicator-row">
+                <span>Next Earnings:</span>
+                <strong>
+                  {stock.earnings.next_earnings_date
+                    ? `${stock.earnings.next_earnings_date} (${stock.earnings.days_to_earnings}d)`
+                    : "N/A"}
+                </strong>
+              </div>
+            </div>
+          )}
 
         </div>
       </div>
+
+      {stock.top_catalysts && stock.top_catalysts.length > 0 && (
+        <div className="drawer-section">
+          <span className="drawer-section-label">Filtered High-Materiality Catalysts (SEC / News / Leadership)</span>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginTop: '0.5rem' }}>
+            {stock.top_catalysts.slice(0, 4).map((cat) => (
+              <div key={cat.cluster_id} style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: '8px', padding: '0.6rem 0.75rem', fontSize: '0.8rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', marginBottom: '0.2rem', flexWrap: 'wrap' }}>
+                  <strong style={{ color: 'var(--text-primary)' }}>{cat.source} • {cat.event_category}</strong>
+                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                    {cat.horizon_impact} • Mat: {formatFloat(cat.materiality_score, 2)}
+                  </span>
+                </div>
+                <div style={{ color: 'var(--text-secondary)' }}>{cat.headline}</div>
+                {cat.rationale && <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>{cat.rationale}</div>}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -356,37 +429,52 @@ function calculateTradeSetup(stock) {
     patternDesc = "Indicators are in equilibrium. Support and resistance levels are clear, favoring range-bound swing trades.";
   }
   
-  // Trade targets logic
+  // Trade targets logic: prioritize real Support/ATR Stop-Loss + 1.5% account risk position sizing
+  const vs = stock.vol_sector || {};
+  const realSupport = vs.support_level;
+  const realResistance = vs.resistance_level;
+  const realStop = vs.suggested_stop_loss;
+
   if (setupType === "Long") {
-    entry = price * 0.99; // Buy pullback at 1.0% below price
-    stopLoss = entry * 0.965; // 3.5% stop loss
-    target1 = entry * 1.05; // 5% Target 1
-    target2 = entry * 1.10; // 10% Target 2
+    entry = vs.breakout_confirmed ? price : (realSupport && vs.near_support ? realSupport * 1.005 : price * 0.992);
+    stopLoss = (realStop && realStop < entry) ? realStop : entry * 0.965;
+    target1 = (realResistance && realResistance > entry * 1.02) ? realResistance : entry * 1.05;
+    target2 = Math.max(target1 * 1.04, entry + (entry - stopLoss) * 2.5);
   } else if (setupType === "Short") {
-    entry = price * 1.01; // Short bounce at 1.0% above price
-    stopLoss = entry * 1.035; // 3.5% stop loss
-    target1 = entry * 0.95; // 5% Target 1
-    target2 = entry * 0.90; // 10% Target 2
+    entry = price * 1.005;
+    stopLoss = (realResistance && realResistance > entry) ? realResistance * 1.015 : entry * 1.035;
+    target1 = (realSupport && realSupport < entry * 0.98) ? realSupport : entry * 0.95;
+    target2 = Math.min(target1 * 0.96, entry - (stopLoss - entry) * 2.5);
   } else {
-    entry = price * 0.985;
-    stopLoss = entry * 0.98;
-    target1 = entry * 1.03;
+    entry = realSupport ? realSupport * 1.01 : price * 0.985;
+    stopLoss = (realStop && realStop < entry) ? realStop : entry * 0.975;
+    target1 = realResistance || entry * 1.03;
     target2 = entry * 1.06;
   }
-  
-  const risk = Math.abs(entry - stopLoss);
+
+  const risk = Math.max(0.01, Math.abs(entry - stopLoss));
   const reward = Math.abs(target2 - entry);
-  const rr = risk > 0 ? (reward / risk) : 2.86;
-  
+  const rr = risk > 0 ? (reward / risk) : 2.5;
+  // 1.5% max account risk sizing (capped at 12% max single-stock portfolio weight)
+  const riskPctOfEntry = entry > 0 ? (risk / entry) * 100.0 : 3.5;
+  const rawAllocPct = riskPctOfEntry > 0 ? (1.5 / riskPctOfEntry) * 100.0 : 10.0;
+  const cappedAllocPct = Math.min(12.0, rawAllocPct);
+  const concentrationCapped = rawAllocPct > 12.0;
+
   return {
     type: setupType,
     entry,
     stopLoss,
     target1,
     target2,
+    support: realSupport,
+    resistance: realResistance,
     pattern,
     patternDesc,
-    rr
+    rr,
+    riskPctOfEntry,
+    suggestedAllocPct: cappedAllocPct,
+    concentrationCapped
   };
 }
 
@@ -423,6 +511,12 @@ function App() {
   const [vixData, setVixData] = useState(null);
   const [vixLoading, setVixLoading] = useState(true);
   const [vixError, setVixError] = useState("");
+
+  // Zero-Key Macro Regime, Dual-Horizon Opportunities & Filtered Catalysts State
+  const [macroData, setMacroData] = useState(null);
+  const [dualOpportunities, setDualOpportunities] = useState(null);
+  const [catalystsFeed, setCatalystsFeed] = useState([]);
+  const [compactingDb, setCompactingDb] = useState(false);
 
   // Handle On-demand Ticker Search
   const handleTickerSearch = async (e, tickerStr = null) => {
@@ -472,13 +566,16 @@ function App() {
     }
     try {
       // Parallel fetch endpoints
-      const [signalsRes, statsRes, healthRes, tradesRes, topStocksRes, vixRes] = await Promise.all([
+      const [signalsRes, statsRes, healthRes, tradesRes, topStocksRes, vixRes, macroRes, oppRes, catRes] = await Promise.all([
         fetch("/api/signals?limit=150"),
         fetch("/api/stats"),
         fetch("/api/health"),
         fetch(`/api/politician-trades?limit=250&prominent_only=${prominentOnly}`),
         fetch(`/api/politician-top-stocks?limit=20&prominent_only=${prominentOnly}`),
-        fetch("/api/market-vix-analysis")
+        fetch("/api/market-vix-analysis"),
+        fetch("/api/macro-regime"),
+        fetch("/api/opportunities?limit=25"),
+        fetch("/api/catalysts?limit=50")
       ]);
 
       if (signalsRes.ok && statsRes.ok && healthRes.ok && tradesRes.ok && topStocksRes.ok) {
@@ -496,6 +593,19 @@ function App() {
         setLastUpdated(new Date().toLocaleTimeString());
       } else {
         console.error("Non-200 response received from backend endpoints.");
+      }
+
+      if (macroRes && macroRes.ok) {
+        const macroJson = await macroRes.json();
+        if (macroJson.status === "success" && macroJson.data) setMacroData(macroJson.data);
+      }
+      if (oppRes && oppRes.ok) {
+        const oppJson = await oppRes.json();
+        if (oppJson.status === "success" && oppJson.data) setDualOpportunities(oppJson.data);
+      }
+      if (catRes && catRes.ok) {
+        const catJson = await catRes.json();
+        if (catJson.status === "success" && catJson.data) setCatalystsFeed(catJson.data);
       }
 
       if (vixRes && vixRes.ok) {
@@ -555,6 +665,21 @@ function App() {
       fetchTrendsData();
     }
   }, [activeTab]);
+
+  // Handle Manual DB Space Compaction
+  const handleCompactDb = async () => {
+    setCompactingDb(true);
+    try {
+      const res = await fetch("/api/db/compact", { method: "POST" });
+      if (res.ok) {
+        await fetchData(false);
+      }
+    } catch (err) {
+      console.error("DB compact error:", err);
+    } finally {
+      setCompactingDb(false);
+    }
+  };
 
   // Handle Manual Data Refresh
   const handleManualRefresh = async () => {
@@ -766,32 +891,66 @@ function App() {
       <div className="option-drawer-card" style={{ borderLeft: `4px solid ${isHold ? 'var(--neutral)' : (strategy.type === 'Call' ? 'var(--success)' : 'var(--danger)')}` }}>
         <div className="option-drawer-header">
           <span className="drawer-section-label" style={{ marginBottom: 0 }}>Option Trading Strategy</span>
-          <span className={badgeClass}>{prefix} {strategy.type} Strategy</span>
+          <span className={badgeClass}>{prefix} {strategy.strategy_name || `${strategy.type} Strategy`}</span>
         </div>
         
         {isHold ? (
           <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
-            No derivative trade is recommended at this time due to neutral indicators or short-term sentiment/recommendation conflict.
+            {strategy.reason || "No derivative trade is recommended at this time due to neutral indicators or liquidity/IV guardrails."}
           </p>
         ) : (
-          <div className="option-drawer-grid">
-            <div className="option-drawer-item">
-              <span>Contract Type</span>
-              <strong>Standard Equity {strategy.type}</strong>
+          <>
+            <div className="option-drawer-grid">
+              <div className="option-drawer-item">
+                <span>Strategy Structure</span>
+                <strong>{strategy.strategy_name || `Standard Equity ${strategy.type}`}</strong>
+              </div>
+              <div className="option-drawer-item">
+                <span>Recommended Strike</span>
+                <strong>
+                  ${formatFloat(strategy.strike, 2)}
+                  {strategy.legs && strategy.legs.length === 2 ? ` / $${formatFloat(strategy.legs[1].strike, 2)}` : ""}
+                </strong>
+              </div>
+              <div className="option-drawer-item">
+                <span>{strategy.action_side === "SELL_CREDIT" ? "Net Credit / Contract" : "Net Debit / Contract"}</span>
+                <strong>${formatFloat(strategy.premium, 2)}/sh (${formatFloat(strategy.amount, 0)}/contract)</strong>
+              </div>
+              <div className="option-drawer-item">
+                <span>Expiration ({strategy.dte ? `${strategy.dte} DTE` : "45–90d"})</span>
+                <strong>{strategy.expiration} EST</strong>
+              </div>
+              {strategy.delta !== null && strategy.delta !== undefined && (
+                <div className="option-drawer-item">
+                  <span>Delta / Daily Theta</span>
+                  <strong>{strategy.delta > 0 ? "+" : ""}{formatFloat(strategy.delta, 2)} / {strategy.theta_daily !== null && strategy.theta_daily !== undefined ? `${formatFloat(strategy.theta_daily, 3)}/d` : "N/A"}</strong>
+                </div>
+              )}
+              {strategy.iv_30 !== null && strategy.iv_30 !== undefined && (
+                <div className="option-drawer-item">
+                  <span>IV30 / IV Rank</span>
+                  <strong>{formatFloat(strategy.iv_30, 1)}% (Rank: {strategy.iv_rank !== null && strategy.iv_rank !== undefined ? `${formatFloat(strategy.iv_rank, 0)}%` : "N/A"})</strong>
+                </div>
+              )}
+              {strategy.max_risk_per_contract !== null && strategy.max_risk_per_contract !== undefined && (
+                <div className="option-drawer-item">
+                  <span>Max Risk / PoP Est.</span>
+                  <strong>${formatFloat(strategy.max_risk_per_contract, 0)} {strategy.pop_est_pct ? `(~${formatFloat(strategy.pop_est_pct, 0)}% PoP)` : ""}</strong>
+                </div>
+              )}
+              {strategy.expected_move_pct !== null && strategy.expected_move_pct !== undefined && (
+                <div className="option-drawer-item">
+                  <span>Implied Expected Move</span>
+                  <strong>±{formatFloat(strategy.expected_move_pct, 1)}%</strong>
+                </div>
+              )}
             </div>
-            <div className="option-drawer-item">
-              <span>Recommended Strike</span>
-              <strong>${formatFloat(strategy.strike, 2)}</strong>
-            </div>
-            <div className="option-drawer-item">
-              <span>Estimated Cost / Premium</span>
-              <strong>${formatFloat(strategy.premium, 2)}/share (${formatFloat(strategy.amount, 0)}/contract)</strong>
-            </div>
-            <div className="option-drawer-item">
-              <span>Expiration Date & Time</span>
-              <strong>{strategy.expiration} EST</strong>
-            </div>
-          </div>
+            {strategy.reason && (
+              <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '0.5rem', marginBottom: 0 }}>
+                {strategy.reason}
+              </p>
+            )}
+          </>
         )}
       </div>
     );
@@ -817,6 +976,27 @@ function App() {
         </div>
         
         <div className="actions-section">
+          {health.gemini_usage && (
+            <span
+              className="badge"
+              title={`Mode: ${health.gemini_usage.mode} | Handled locally (0 tokens): ${health.gemini_usage.items_handled_locally}`}
+              style={{ fontSize: '0.72rem', padding: '0.35rem 0.6rem' }}
+            >
+              AI: {health.gemini_usage.calls_today}/{health.gemini_usage.daily_limit} ({health.gemini_usage.mode})
+            </span>
+          )}
+          {health.db_stats && (
+            <button
+              className="btn btn-secondary"
+              onClick={handleCompactDb}
+              disabled={compactingDb}
+              title="Click to prune expired rows & reclaim SQLite disk space"
+              style={{ fontSize: '0.75rem', padding: '0.4rem 0.7rem' }}
+            >
+              <Icons.Database size={14} />
+              {compactingDb ? "Compacting..." : `DB: ${formatFloat(health.db_stats.total_kb, 0)} KB`}
+            </button>
+          )}
           {lastUpdated && (
             <div className="timestamp-info">
               <p>Last Sync: <strong>{lastUpdated}</strong></p>
@@ -833,6 +1013,47 @@ function App() {
           </button>
         </div>
       </header>
+
+      {/* Zero-Key Macroeconomic & Government Policy Regime Bar */}
+      {macroData && (
+        <section className="glass-card" style={{ padding: '0.9rem 1.25rem', display: 'flex', flexDirection: 'column', gap: '0.65rem', borderLeft: `4px solid var(--${macroData.regime_theme === 'emerald' ? 'success' : macroData.regime_theme === 'rose' ? 'danger' : 'warning'})` }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '0.75rem', fontWeight: '700', textTransform: 'uppercase', color: 'var(--text-muted)' }}>Macro Regime:</span>
+              <strong style={{ fontSize: '0.95rem', color: 'var(--text-primary)' }}>{macroData.regime}</strong>
+              <span className="badge" style={{ fontSize: '0.72rem' }}>{macroData.rate_stance}</span>
+            </div>
+            <div style={{ display: 'flex', gap: '1.1rem', flexWrap: 'wrap', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+              {macroData.indicators?.fed_funds_rate !== null && macroData.indicators?.fed_funds_rate !== undefined && (
+                <span>Fed Funds: <strong style={{ color: 'var(--text-primary)' }}>{formatFloat(macroData.indicators.fed_funds_rate, 2)}%</strong></span>
+              )}
+              {macroData.indicators?.core_cpi_yoy_pct !== null && macroData.indicators?.core_cpi_yoy_pct !== undefined && (
+                <span>Core CPI YoY: <strong style={{ color: 'var(--text-primary)' }}>{formatFloat(macroData.indicators.core_cpi_yoy_pct, 1)}%</strong></span>
+              )}
+              {macroData.indicators?.core_pce_yoy_pct !== null && macroData.indicators?.core_pce_yoy_pct !== undefined && (
+                <span>Core PCE: <strong style={{ color: 'var(--text-primary)' }}>{formatFloat(macroData.indicators.core_pce_yoy_pct, 1)}%</strong></span>
+              )}
+              {macroData.indicators?.yield_10y !== null && macroData.indicators?.yield_10y !== undefined && (
+                <span>10Y Yield: <strong style={{ color: 'var(--text-primary)' }}>{formatFloat(macroData.indicators.yield_10y, 2)}%</strong></span>
+              )}
+              {macroData.indicators?.yield_curve_10y_2y !== null && macroData.indicators?.yield_curve_10y_2y !== undefined && (
+                <span>10Y-2Y: <strong className={macroData.indicators.yield_curve_10y_2y < 0 ? "trend-down" : "trend-up"}>{macroData.indicators.yield_curve_10y_2y > 0 ? "+" : ""}{formatFloat(macroData.indicators.yield_curve_10y_2y, 2)}%</strong></span>
+              )}
+              {macroData.indicators?.hy_credit_spread_bps !== null && macroData.indicators?.hy_credit_spread_bps !== undefined && (
+                <span>HY Credit OAS: <strong style={{ color: 'var(--text-primary)' }}>{formatFloat(macroData.indicators.hy_credit_spread_bps, 0)} bps</strong></span>
+              )}
+            </div>
+          </div>
+          {macroData.policy_updates && macroData.policy_updates.length > 0 && (
+            <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', fontSize: '0.75rem', color: 'var(--text-muted)', borderTop: '1px solid rgba(255,255,255,0.05)', paddingTop: '0.45rem' }}>
+              <strong style={{ color: 'var(--text-secondary)' }}>Fed & Policy Feed:</strong>
+              {macroData.policy_updates.slice(0, 2).map((p, idx) => (
+                <span key={idx}>• [{p.source}] {p.title.slice(0, 95)}{p.title.length > 95 ? "..." : ""}</span>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Executive Market Summary Spotlights */}
       <section className="metrics-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))' }}>
@@ -1079,38 +1300,66 @@ function App() {
                   <strong>{searchResult.sma_200 !== null ? `$${formatFloat(searchResult.sma_200)}` : "N/A"}</strong>
                 </div>
                 <div className="indicator-row" style={{ borderTop: '1px solid rgba(255,255,255,0.05)', paddingTop: '0.35rem', marginTop: '0.35rem' }}>
-                  <span>Short Term:</span>
+                  <span>Short Term (0-100):</span>
                   <strong className={searchResult.short_term_signal.includes("Buy") ? "trend-up" : searchResult.short_term_signal.includes("Sell") ? "trend-down" : "trend-neutral"}>
-                    {searchResult.short_term_signal}
+                    {searchResult.short_term_signal} ({formatFloat(searchResult.short_term_score, 0)})
                   </strong>
                 </div>
+                {searchResult.vol_sector?.rvol_20d !== null && searchResult.vol_sector?.rvol_20d !== undefined && (
+                  <div className="indicator-row">
+                    <span>RVOL / vs {searchResult.vol_sector.sector_etf}:</span>
+                    <strong>{formatFloat(searchResult.vol_sector.rvol_20d, 1)}x ({searchResult.vol_sector.abnormal_ret_5d_pct > 0 ? "+" : ""}{formatFloat(searchResult.vol_sector.abnormal_ret_5d_pct, 1)}%)</strong>
+                  </div>
+                )}
+                {searchResult.vol_sector?.support_level && (
+                  <div className="indicator-row">
+                    <span>Support / Resistance:</span>
+                    <strong>${formatFloat(searchResult.vol_sector.support_level)} / ${formatFloat(searchResult.vol_sector.resistance_level)}</strong>
+                  </div>
+                )}
               </div>
 
               {/* Fundamental Valuation Card */}
               <div className="indicator-card" style={{ margin: 0 }}>
-                <h4 style={{ margin: '0 0 0.75rem 0' }}>Fundamental Ratios</h4>
+                <h4 style={{ margin: '0 0 0.75rem 0' }}>Fundamental & Earnings</h4>
                 <div className="indicator-row">
-                  <span>PEG Ratio:</span>
-                  <strong className={searchResult.peg_ratio > 0 && searchResult.peg_ratio < 1.0 ? "trend-up" : "trend-neutral"}>
-                    {searchResult.peg_ratio !== null ? formatFloat(searchResult.peg_ratio) : "N/A"}
+                  <span>PEG / Fwd P/E:</span>
+                  <strong>
+                    {searchResult.peg_ratio !== null ? formatFloat(searchResult.peg_ratio) : "N/A"} / {searchResult.earnings?.forward_pe ? formatFloat(searchResult.earnings.forward_pe, 1) : (searchResult.pe_ratio !== null ? formatFloat(searchResult.pe_ratio, 1) : "N/A")}
                   </strong>
                 </div>
                 <div className="indicator-row">
-                  <span>P/E Ratio:</span>
-                  <strong>{searchResult.pe_ratio !== null ? formatFloat(searchResult.pe_ratio, 1) : "N/A"}</strong>
+                  <span>FCF Yield / Op Margin Δ:</span>
+                  <strong>
+                    {searchResult.earnings?.fcf_yield_pct !== null && searchResult.earnings?.fcf_yield_pct !== undefined ? `${formatFloat(searchResult.earnings.fcf_yield_pct, 1)}%` : "N/A"}
+                    {searchResult.earnings?.op_margin_yoy_delta_pp !== null && searchResult.earnings?.op_margin_yoy_delta_pp !== undefined ? ` (${searchResult.earnings.op_margin_yoy_delta_pp > 0 ? "+" : ""}${formatFloat(searchResult.earnings.op_margin_yoy_delta_pp, 1)}pp)` : ""}
+                  </strong>
                 </div>
                 <div className="indicator-row">
-                  <span>Politician Buy/Sell:</span>
-                  <strong style={{ fontSize: '0.85rem' }}>
-                    <span className="tx-buy">{searchResult.buy_count}</span> / <span className="tx-sell">{searchResult.sell_count}</span>
+                  <span>EPS Beat / 4Q Rate:</span>
+                  <strong className={(searchResult.earnings?.last_eps_surprise_pct || 0) >= 0 ? "trend-up" : "trend-down"}>
+                    {searchResult.earnings?.last_eps_surprise_pct !== null && searchResult.earnings?.last_eps_surprise_pct !== undefined
+                      ? `${searchResult.earnings.last_eps_surprise_pct > 0 ? "+" : ""}${formatFloat(searchResult.earnings.last_eps_surprise_pct, 1)}%`
+                      : "N/A"}
+                    {searchResult.earnings?.eps_quarters_checked > 0 ? ` (${searchResult.earnings.eps_beat_count_4q}/${searchResult.earnings.eps_quarters_checked})` : ""}
                   </strong>
+                </div>
+                <div className="indicator-row">
+                  <span>C-Suite Insiders (90d):</span>
+                  <strong style={{ fontSize: '0.82rem' }}>{searchResult.insiders?.label || "Neutral"}</strong>
                 </div>
                 <div className="indicator-row" style={{ borderTop: '1px solid rgba(255,255,255,0.05)', paddingTop: '0.35rem', marginTop: '0.35rem' }}>
-                  <span>Long Term:</span>
+                  <span>Long Term (0-100):</span>
                   <strong className={searchResult.long_term_signal.includes("Buy") ? "trend-up" : searchResult.long_term_signal.includes("Sell") ? "trend-down" : "trend-neutral"}>
-                    {searchResult.long_term_signal}
+                    {searchResult.long_term_signal} ({formatFloat(searchResult.long_term_score, 0)})
                   </strong>
                 </div>
+                {searchResult.quadrant && (
+                  <div className="indicator-row">
+                    <span>Quadrant:</span>
+                    <strong>{searchResult.quadrant}</strong>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1146,10 +1395,22 @@ function App() {
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.75rem', borderTop: '1px solid rgba(255,255,255,0.05)', paddingTop: '0.5rem' }}>
-                    <span style={{ color: 'var(--text-muted)' }}>Favorable R/R Ratio:</span>
-                    <strong style={{ color: setup.rr >= 2.0 ? 'var(--success)' : 'var(--warning)' }}>1 : {formatFloat(setup.rr)}</strong>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.75rem', borderTop: '1px solid rgba(255,255,255,0.05)', paddingTop: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
+                    <span>
+                      <span style={{ color: 'var(--text-muted)' }}>R/R: </span>
+                      <strong style={{ color: setup.rr >= 2.0 ? 'var(--success)' : 'var(--warning)' }}>1 : {formatFloat(setup.rr)}</strong>
+                    </span>
+                    <span>
+                      <span style={{ color: 'var(--text-muted)' }}>1.5% Risk Size: </span>
+                      <strong style={{ color: 'var(--text-primary)' }}>{formatFloat(setup.suggestedAllocPct, 1)}% of acct</strong>
+                      {setup.concentrationCapped && <span style={{ color: 'var(--warning)', marginLeft: '0.35rem' }}>(Capped ≤12% max weight)</span>}
+                    </span>
                   </div>
+                  {searchResult.sell_triggers && searchResult.sell_triggers.length > 0 && (
+                    <div style={{ fontSize: '0.75rem', color: 'var(--danger)', background: 'rgba(244,63,94,0.08)', padding: '0.45rem 0.65rem', borderRadius: '6px' }}>
+                      <strong>Sell / Exit Triggers:</strong> {searchResult.sell_triggers.join(" • ")}
+                    </div>
+                  )}
                 </div>
               );
             })()}
@@ -1463,6 +1724,12 @@ function App() {
             onClick={() => setActiveTab("opportunities")}
           >
             Stock Opportunities
+          </button>
+          <button 
+            className={`tab-btn ${activeTab === "dual_horizon" ? "active" : ""}`}
+            onClick={() => setActiveTab("dual_horizon")}
+          >
+            Dual-Horizon & Catalysts
           </button>
           <button 
             className={`tab-btn ${activeTab === "trends" ? "active" : ""}`}
@@ -2215,6 +2482,121 @@ function App() {
             )}
           </section>
         </>
+      )}
+
+      {activeTab === "dual_horizon" && (
+        <section style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '1.25rem' }}>
+            {/* Short-Term High-Velocity Trades */}
+            <div className="glass-card" style={{ padding: '1.25rem' }}>
+              <h3 style={{ margin: '0 0 0.25rem 0', fontFamily: 'var(--font-display)' }}>Short-Term Catalyst Trades (Days → Weeks)</h3>
+              <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 0 }}>
+                Ranked by filtered catalysts, earnings PEAD, analyst revisions, RVOL, sector alpha & real option chains.
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                {(dualOpportunities?.short_term || []).slice(0, 8).map((item) => (
+                  <div key={`st-${item.ticker}`} onClick={() => setSelectedAnalysisStock(item)} style={{ cursor: 'pointer', background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: '10px', padding: '0.75rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                        <strong style={{ fontSize: '1.05rem' }}>{item.ticker}</strong>
+                        <span className="badge" style={{ fontSize: '0.7rem' }}>{item.quadrant}</span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                        <strong>${formatFloat(item.last_price)}</strong>
+                        {getSignalBadge(item.short_term_signal)}
+                        <span style={{ fontSize: '0.8rem', fontWeight: '700' }}>{formatFloat(item.short_term_score, 0)}/100</span>
+                      </div>
+                    </div>
+                    <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', margin: '0.4rem 0 0.25rem 0' }}>{item.short_term_reason}</p>
+                    <div style={{ display: 'flex', gap: '0.85rem', fontSize: '0.72rem', color: 'var(--text-muted)', flexWrap: 'wrap' }}>
+                      <span>Opt: <strong style={{ color: 'var(--text-primary)' }}>{item.option_strategy?.strategy_name || item.option_strategy?.type || "N/A"}</strong></span>
+                      {item.option_strategy?.iv_rank !== null && item.option_strategy?.iv_rank !== undefined && (
+                        <span>IV Rank: <strong>{formatFloat(item.option_strategy.iv_rank, 0)}%</strong></span>
+                      )}
+                      {item.event_risk_flags && item.event_risk_flags.length > 0 && (
+                        <span style={{ color: 'var(--warning)' }}>⚠ {item.event_risk_flags.join(", ")}</span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+                {(!dualOpportunities || !dualOpportunities.short_term || dualOpportunities.short_term.length === 0) && (
+                  <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>Click "Refresh Data" or search a ticker to populate Dual-Horizon scores.</p>
+                )}
+              </div>
+            </div>
+
+            {/* Long-Term Fundamental Compounders */}
+            <div className="glass-card" style={{ padding: '1.25rem' }}>
+              <h3 style={{ margin: '0 0 0.25rem 0', fontFamily: 'var(--font-display)' }}>Long-Term Investments (Months → Years)</h3>
+              <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 0 }}>
+                Ranked by 4-quarter EPS beat rate, revenue growth vs. expectations, FCF margin, PEG, and C-suite alignment.
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                {(dualOpportunities?.long_term || []).slice(0, 8).map((item) => (
+                  <div key={`lt-${item.ticker}`} onClick={() => setSelectedAnalysisStock(item)} style={{ cursor: 'pointer', background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.06)', borderRadius: '10px', padding: '0.75rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                        <strong style={{ fontSize: '1.05rem' }}>{item.ticker}</strong>
+                        <span className="badge" style={{ fontSize: '0.7rem' }}>{item.quadrant}</span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                        <strong>${formatFloat(item.last_price)}</strong>
+                        {getSignalBadge(item.long_term_signal)}
+                        <span style={{ fontSize: '0.8rem', fontWeight: '700' }}>{formatFloat(item.long_term_score, 0)}/100</span>
+                      </div>
+                    </div>
+                    <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', margin: '0.4rem 0 0.25rem 0' }}>{item.long_term_reason}</p>
+                    <div style={{ display: 'flex', gap: '0.85rem', fontSize: '0.72rem', color: 'var(--text-muted)', flexWrap: 'wrap' }}>
+                      <span>PEG: <strong style={{ color: 'var(--text-primary)' }}>{item.peg_ratio !== null ? formatFloat(item.peg_ratio) : "N/A"}</strong></span>
+                      {item.earnings?.eps_quarters_checked > 0 && (
+                        <span>4Q Beats: <strong style={{ color: 'var(--text-primary)' }}>{item.earnings.eps_beat_count_4q}/{item.earnings.eps_quarters_checked}</strong></span>
+                      )}
+                      {item.earnings?.fcf_margin_pct !== null && item.earnings?.fcf_margin_pct !== undefined && (
+                        <span>FCF Margin: <strong style={{ color: 'var(--text-primary)' }}>{formatFloat(item.earnings.fcf_margin_pct, 1)}%</strong></span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+                {(!dualOpportunities || !dualOpportunities.long_term || dualOpportunities.long_term.length === 0) && (
+                  <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>Click "Refresh Data" or search a ticker to populate Long-Term fundamentals.</p>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Filtered High-Materiality Catalysts Feed (Noise Removed) */}
+          <div className="glass-card" style={{ padding: '1.25rem' }}>
+            <h3 style={{ margin: '0 0 0.25rem 0', fontFamily: 'var(--font-display)' }}>Filtered Market-Moving Catalysts (Noise & Clickbait Removed)</h3>
+            <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 0 }}>
+              Deduplicated SEC Form 8-K filings, leadership changes, guidance revisions, and Tier-1/2 company events.
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
+              {catalystsFeed.slice(0, 15).map((cat) => (
+                <div key={cat.cluster_id} style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.05)', borderRadius: '8px', padding: '0.65rem 0.85rem', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '1rem', flexWrap: 'wrap' }}>
+                  <div style={{ flex: 1, minWidth: '240px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', marginBottom: '0.2rem' }}>
+                      <strong style={{ color: 'var(--primary)' }}>{cat.ticker}</strong>
+                      <span className="badge" style={{ fontSize: '0.7rem' }}>{cat.event_category}</span>
+                      <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{cat.source} • Horizon: {cat.horizon_impact}</span>
+                      {cat.leadership_flag && <span style={{ fontSize: '0.72rem', color: 'var(--warning)' }}>★ {cat.leadership_flag}</span>}
+                    </div>
+                    <div style={{ fontSize: '0.86rem', color: 'var(--text-primary)' }}>{cat.headline}</div>
+                    {cat.rationale && <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginTop: '0.2rem' }}>{cat.rationale}</div>}
+                  </div>
+                  <div style={{ textAlign: 'right', fontSize: '0.75rem' }}>
+                    {getSentimentPill(cat.sentiment_score)}
+                    <div style={{ color: 'var(--text-muted)', marginTop: '0.25rem' }}>
+                      Mat: {formatFloat(cat.materiality_score, 2)} • Mentions: {cat.mention_count}
+                    </div>
+                  </div>
+                </div>
+              ))}
+              {catalystsFeed.length === 0 && (
+                <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>No high-materiality catalysts ingested yet. Run Refresh Data or search a ticker.</p>
+              )}
+            </div>
+          </div>
+        </section>
       )}
 
       {/* Signal Row detail drawer/modal */}

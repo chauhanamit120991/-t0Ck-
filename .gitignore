@@ -4,10 +4,22 @@ $t0ck$/backend/__pycache__/
 **/__pycache__/
 *.pyc
 
-# Local Database & Environment Files
+# Local Database & SQLite WAL/SHM Files
 $t0ck$/backend/market.db
-$t0ck$/backend/.env
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Secrets & Environment Files (NEVER commit real API keys!)
 .env
+**/.env
+**/.env.*
+!**/.env.template
+*.key
+*.pem
+jwt_secret.txt
 
 # macOS System Files
 .DS_Store

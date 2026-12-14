@@ -4,3 +4,5 @@ yfinance
 google-genai
 python-dotenv
 pydantic
+httpx
+certifi

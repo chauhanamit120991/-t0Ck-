@@ -1,374 +1,526 @@
+import logging
+import math
 import os
-from fastapi import FastAPI, BackgroundTasks, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+import re
+import secrets
+import threading
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
-from dotenv import load_dotenv
+from datetime import datetime, timezone
+from typing import Dict
 
-# Load environment variables from .env file (if present)
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
-from database import init_db, get_all_signals, get_stats, get_recent_politician_trades, get_top_politician_stocks
-from scheduler import scheduler, run_update_cycle, fetch_and_process_politician_trades
+from database import (
+    calculate_long_short_signals,
+    calculate_option_recommendation,
+    get_all_signals,
+    get_catalysts,
+    get_db_connection,
+    get_db_size_stats,
+    get_macro_state,
+    get_opportunities_ranked,
+    get_recent_politician_trades,
+    get_sector_for_ticker,
+    get_stats,
+    get_top_politician_stocks,
+    init_db,
+    maintenance_cleanup,
+)
+from gemini_client import get_gemini_usage_stats
+from market_intel import safe_http_get, validate_ticker
+from scheduler import (
+    analyze_ticker_on_demand,
+    fetch_and_process_politician_trades,
+    get_ticker_trade_and_sentiment_stats,
+    run_update_cycle,
+    scheduler,
+    sync_macro_regime,
+)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("api")
+
+# ---------------------------------------------------------------------------
+# Lightweight In-Memory Sliding-Window Rate Limiter (Zero External Deps)
+# ---------------------------------------------------------------------------
+
+_rate_lock = threading.Lock()
+_rate_buckets: Dict[str, deque] = defaultdict(deque)
+
+
+def _check_rate_limit(client_key: str, max_requests: int, window_seconds: int) -> bool:
+    now = time.monotonic()
+    with _rate_lock:
+        bucket = _rate_buckets[client_key]
+        while bucket and (now - bucket[0]) > window_seconds:
+            bucket.popleft()
+        if len(bucket) >= max_requests:
+            return False
+        bucket.append(now)
+        return True
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup actions
-    logger = app.extra.get("logger")
-    if logger:
-        logger.info("Initializing database...")
+    logger.info("Initializing ultra-lite SQLite database...")
     init_db()
-    
-    # Start the background news parsing scheduler
     scheduler.start()
     yield
-    # Shutdown actions
     scheduler.stop()
+
 
 app = FastAPI(
     title="CapitalIntel Financial Intelligence API",
-    description="Backend API serving stock market sentiment signals and background analytics",
-    version="1.0.0",
-    lifespan=lifespan
+    description="Zero-key, ultra-lite stock & options dual-horizon analysis API",
+    version="2.0.0",
+    lifespan=lifespan,
 )
 
-# Set up logging on app instance for lifecycle access
-import logging
-logging.basicConfig(level=logging.INFO)
-app.extra["logger"] = logging.getLogger("api")
+app.extra["logger"] = logger
 
-# CORS setup for local React/Vite development frontend
+# Strict CORS allow-list (never wildcard origins with credentials)
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000",
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000"
-    ],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "Accept"],
 )
+
+
+# Security Headers & API Rate-Limiting Middleware
+# TODO(security): For multi-user or public Render deployments, enforce server-side
+# authentication (OAuth2/OIDC or Argon2 sessions with __Host- HttpOnly Secure cookies
+# and CSRF tokens) on all /api/* routes, especially POST /api/refresh and POST /api/db/compact.
+@app.middleware("http")
+async def security_and_rate_limit_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/"):
+        client_ip = request.client.host if request.client else "unknown"
+        if path in ("/api/refresh", "/api/db/compact"):
+            allowed = _check_rate_limit(f"expensive:{client_ip}", max_requests=4, window_seconds=60)
+        elif path == "/api/stock-analysis":
+            allowed = _check_rate_limit(f"analysis:{client_ip}", max_requests=30, window_seconds=60)
+        else:
+            allowed = _check_rate_limit(f"general:{client_ip}", max_requests=120, window_seconds=60)
+
+        if not allowed:
+            return Response(
+                content='{"detail":"Rate limit exceeded. Please retry shortly."}',
+                status_code=429,
+                media_type="application/json",
+            )
+
+    csp_nonce = secrets.token_urlsafe(16)
+    request.state.csp_nonce = csp_nonce
+
+    response: Response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    # Strict nonce-based CSP (zero 'unsafe-inline' in script-src).
+    # TODO(security): Pre-compile frontend JSX with Vite/esbuild so 'unsafe-eval' can also be removed.
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        f"script-src 'self' https://cdnjs.cloudflare.com 'unsafe-eval' 'nonce-{csp_nonce}'; "
+        "style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; "
+        "font-src 'self' https://fonts.gstatic.com; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none'; "
+        "object-src 'none';"
+    )
+    if path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# ---------------------------------------------------------------------------
+# New Zero-Key Dual-Horizon & Macro Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/macro-regime")
+async def read_macro_regime(refresh: bool = False):
+    """Returns live Macroeconomic & Policy Regime (FRED CSV, Fed RSS, Federal Register, VIX/Yields)."""
+    try:
+        data = sync_macro_regime(force=refresh)
+        return {"status": "success", "data": data}
+    except Exception as exc:
+        logger.error("Failed to fetch macro regime: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to fetch macroeconomic regime.")
+
+
+@app.get("/api/opportunities")
+async def read_opportunities(horizon: str = "all", limit: int = 30):
+    """
+    Returns tracked stocks separated cleanly into Short-Term Trades, Long-Term Compounders,
+    Aligned Leaders, Tactical Trades, and Contrarian Accumulation pullbacks.
+    """
+    if horizon not in ("all", "short_term", "long_term"):
+        raise HTTPException(status_code=400, detail="Invalid horizon parameter.")
+    try:
+        data = get_opportunities_ranked(horizon=horizon, limit=limit)
+        data["macro_regime"] = get_macro_state()
+        return {"status": "success", "data": data}
+    except Exception as exc:
+        logger.error("Failed to compute ranked opportunities: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to fetch opportunities.")
+
+
+@app.get("/api/catalysts")
+async def read_catalysts(ticker: str = None, limit: int = 60):
+    """Returns deduplicated, noise-filtered SEC 8-K, leadership, earnings, and policy catalysts."""
+    cleaned_ticker = None
+    if ticker:
+        try:
+            cleaned_ticker = validate_ticker(ticker)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid ticker symbol.")
+    try:
+        events = get_catalysts(ticker=cleaned_ticker, limit=limit)
+        return {"status": "success", "data": events}
+    except Exception as exc:
+        logger.error("Failed to fetch catalysts: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to fetch catalysts.")
+
+
+@app.post("/api/db/compact")
+async def compact_database():
+    """Manually prunes expired rows and runs SQLite VACUUM + WAL truncation to reclaim disk space."""
+    try:
+        before = get_db_size_stats()
+        after = maintenance_cleanup(force_vacuum=True)
+        return {
+            "status": "success",
+            "before_kb": before["total_kb"],
+            "after_kb": after["total_kb"],
+            "reclaimed_kb": round(max(0.0, before["total_kb"] - after["total_kb"]), 1),
+            "db_stats": after,
+        }
+    except Exception as exc:
+        logger.error("Database compaction failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to compact database.")
+
+
+# ---------------------------------------------------------------------------
+# Upgraded Existing Endpoints (100% Backward Compatible)
+# ---------------------------------------------------------------------------
+
 
 @app.get("/api/signals")
 async def read_signals(limit: int = 100):
-    """Retrieves list of latest signals from the SQLite database."""
     try:
         signals = get_all_signals(limit=limit)
         return {"status": "success", "data": signals}
-    except Exception as e:
-        # TODO(security): Log detailed error system-side
+    except Exception as exc:
+        logger.error("Failed to fetch signals: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to fetch signals.")
+
 
 @app.get("/api/stats")
 async def read_stats():
-    """Retrieves statistical aggregates of tracked stock tickers."""
     try:
         stats = get_stats()
+        stats["db_stats"] = get_db_size_stats()
         return {"status": "success", "data": stats}
-    except Exception as e:
-        # TODO(security): Log detailed error system-side
+    except Exception as exc:
+        logger.error("Failed to fetch statistics: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to fetch statistics.")
+
 
 @app.post("/api/refresh")
 async def refresh_signals():
-    """Triggers an immediate update cycle for stock prices/news AND politician trades."""
+    """Triggers a full zero-key refresh (macro + Congressional trades + tracked tickers + DB compaction)."""
     try:
-        # Sync politician trades first
         new_trades = fetch_and_process_politician_trades()
-        # Run the stock price & news update cycle
         stats = run_update_cycle()
         stats["new_trades"] = new_trades
         return stats
-    except Exception as e:
-        # TODO(security): Log detailed error system-side in a production environment
-        raise HTTPException(status_code=500, detail=f"Refresh failed: {str(e)}")
+    except Exception as exc:
+        logger.error("Refresh cycle failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Refresh cycle failed.")
+
 
 @app.get("/api/politician-trades")
-async def read_politician_trades(limit: int = 100, ticker: str = None, party: str = None, tx_type: str = None, prominent_only: bool = True):
-    """Retrieves list of latest politician stock trades from the SQLite database."""
+async def read_politician_trades(
+    limit: int = 100,
+    ticker: str = None,
+    party: str = None,
+    tx_type: str = None,
+    prominent_only: bool = True,
+):
     try:
-        trades = get_recent_politician_trades(limit=limit, ticker=ticker, party=party, tx_type=tx_type, prominent_only=prominent_only)
+        trades = get_recent_politician_trades(
+            limit=limit, ticker=ticker, party=party, tx_type=tx_type, prominent_only=prominent_only
+        )
         return {"status": "success", "data": trades}
-    except Exception as e:
-        # TODO(security): Log detailed error system-side in a production environment
+    except Exception as exc:
+        logger.error("Failed to fetch politician trades: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to fetch politician trades.")
+
 
 @app.get("/api/politician-top-stocks")
 async def read_politician_top_stocks(limit: int = 10, prominent_only: bool = True):
-    """Retrieves the list of most bought stock tickers by politicians."""
     try:
         stocks = get_top_politician_stocks(limit=limit, prominent_only=prominent_only)
         return {"status": "success", "data": stocks}
-    except Exception as e:
-        # TODO(security): Log detailed error system-side in a production environment
+    except Exception as exc:
+        logger.error("Failed to fetch top politician stocks: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to fetch top politician stocks.")
+
 
 @app.get("/api/stock-chart")
 async def get_stock_chart(ticker: str):
     """Retrieves 6 months of historical daily stock candles for charting."""
-    import re
-    if not ticker or not isinstance(ticker, str) or not re.match(r"^[A-Za-z0-9\.\-^=]{1,20}$", ticker):
+    try:
+        ticker_clean = validate_ticker(ticker)
+    except ValueError:
         raise HTTPException(status_code=400, detail="Invalid ticker symbol.")
+
     try:
         import yfinance as yf
-        t = yf.Ticker(ticker.upper())
-        hist = t.history(period="6mo")
+        hist = yf.Ticker(ticker_clean).history(period="6mo")
         if hist.empty:
-            raise HTTPException(status_code=404, detail=f"No chart data found for {ticker}")
-        
-        # Format for lightweight charts: array of objects with time (YYYY-MM-DD), open, high, low, close
-        data = []
-        for index, row in hist.iterrows():
-            data.append({
+            raise HTTPException(status_code=404, detail="No chart data found for ticker.")
+
+        data = [
+            {
                 "time": index.strftime("%Y-%m-%d"),
                 "open": float(row["Open"]),
                 "high": float(row["High"]),
                 "low": float(row["Low"]),
                 "close": float(row["Close"]),
-                "volume": int(row["Volume"])
-            })
+                "volume": int(row["Volume"]),
+            }
+            for index, row in hist.iterrows()
+        ]
         return {"status": "success", "data": data}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch chart data.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Failed to fetch chart data for %s: %s", ticker_clean, exc)
+        raise HTTPException(status_code=500, detail="Failed to fetch chart data.")
+
 
 @app.get("/api/stock-analysis")
-async def get_stock_analysis_detail(ticker: str):
-    """Retrieves the cached stock analysis (including RSI, SMA, etc.) for a specific ticker, fallback to on-demand calculation if not cached."""
-    import re
-    if not ticker or not isinstance(ticker, str) or not re.match(r"^[A-Za-z0-9\.\-^=]{1,20}$", ticker):
-        raise HTTPException(status_code=400, detail="Invalid ticker symbol.")
+async def get_stock_analysis_detail(ticker: str, refresh: bool = False):
+    """
+    Retrieves cached Dual-Horizon analysis (earnings beat/miss, SEC 8-K/Form 4, RVOL,
+    sector alpha, real option chain plan, quadrant) or computes it live on demand.
+    """
     try:
-        ticker_upper = ticker.upper().strip()
-        from database import get_db_connection, calculate_option_recommendation, get_sector_for_ticker, calculate_long_short_signals
-        
-        conn = get_db_connection()
+        ticker_upper = validate_ticker(ticker)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid ticker symbol.")
+
+    try:
         data = None
-        try:
-            cursor = conn.execute("SELECT * FROM stock_analysis WHERE ticker = ?", (ticker_upper,))
-            row = cursor.fetchone()
-            if row:
-                data = dict(row)
-        finally:
-            conn.close()
-            
-        if not data:
-            from scheduler import analyze_ticker_on_demand
-            data = analyze_ticker_on_demand(ticker_upper)
-            
-        if data:
-            # Enrich with trade stats and option strategy
-            from scheduler import get_ticker_trade_and_sentiment_stats
-            buy_count, sell_count, avg_sentiment = get_ticker_trade_and_sentiment_stats(ticker_upper)
-            
-            # Fetch average transaction bounds if trade exists
-            avg_amount_low = 0.0
-            avg_amount_high = 0.0
+        if not refresh:
             conn = get_db_connection()
             try:
-                cursor_amt = conn.execute(
-                    "SELECT AVG(amount_low), AVG(amount_high) FROM politician_trades WHERE ticker = ?",
-                    (ticker_upper,)
-                )
-                row_amt = cursor_amt.fetchone()
-                if row_amt:
-                    avg_amount_low = row_amt[0] if row_amt[0] is not None else 0.0
-                    avg_amount_high = row_amt[1] if row_amt[1] is not None else 0.0
+                row = conn.execute(
+                    "SELECT * FROM stock_analysis WHERE ticker = ?", (ticker_upper,)
+                ).fetchone()
+                if row and row["intel_json"]:
+                    data = dict(row)
             finally:
                 conn.close()
-                
-            data["buy_count"] = buy_count
-            data["sell_count"] = sell_count
-            data["avg_news_sentiment"] = avg_sentiment
-            data["avg_amount_low"] = avg_amount_low
-            data["avg_amount_high"] = avg_amount_high
-            data["sector"] = get_sector_for_ticker(ticker_upper)
-            
-            # Align key names to match expected top stocks / signals UI payload format
-            data["last_price"] = data.get("price")
-            data["signal"] = data.get("recommendation")
-            
-            # Compute long/short term recommendation breakdown details
-            data = calculate_long_short_signals(data)
-            
-            # Option recommendation strategy contract
+
+        if not data:
+            data = analyze_ticker_on_demand(ticker_upper)
+
+        if not data:
+            return {"status": "not_found", "data": None}
+
+        buy_count, sell_count, avg_sentiment = get_ticker_trade_and_sentiment_stats(ticker_upper)
+
+        avg_amount_low = avg_amount_high = 0.0
+        conn = get_db_connection()
+        try:
+            row_amt = conn.execute(
+                "SELECT AVG(amount_low), AVG(amount_high) FROM politician_trades WHERE ticker = ?",
+                (ticker_upper,),
+            ).fetchone()
+            if row_amt:
+                avg_amount_low = float(row_amt[0] or 0.0)
+                avg_amount_high = float(row_amt[1] or 0.0)
+        finally:
+            conn.close()
+
+        data["buy_count"] = buy_count
+        data["sell_count"] = sell_count
+        data["avg_news_sentiment"] = avg_sentiment
+        data["avg_amount_low"] = avg_amount_low
+        data["avg_amount_high"] = avg_amount_high
+        data["sector"] = get_sector_for_ticker(ticker_upper)
+        data["last_price"] = data.get("price")
+        data["signal"] = data.get("recommendation")
+
+        data = calculate_long_short_signals(data)
+        data.pop("intel_json", None)
+
+        if not data.get("option_strategy"):
             data["option_strategy"] = calculate_option_recommendation(
                 ticker=ticker_upper,
                 price=data.get("price") or 0.0,
                 recommendation=data.get("recommendation") or "Hold",
                 sentiment_score=avg_sentiment,
-                ref_date_str=None
             )
-            return {"status": "success", "data": data}
-        else:
-            return {"status": "not_found", "data": None}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch stock analysis: {str(e)}")
+
+        data["top_catalysts"] = get_catalysts(ticker=ticker_upper, limit=5)
+        data["macro_context"] = get_macro_state()
+        return {"status": "success", "data": data}
+    except Exception as exc:
+        logger.error("Failed to fetch stock analysis for %s: %s", ticker_upper, exc)
+        raise HTTPException(status_code=500, detail="Failed to fetch stock analysis.")
+
 
 @app.get("/api/market-trends/trending")
 async def get_trending_tickers():
-    """Fetches trending stock tickers from Yahoo Finance and downloads their details."""
+    """Fetches trending stock tickers from Yahoo Finance over TLS-verified HTTPS."""
     try:
-        import urllib.request
-        import ssl
-        import json
         import yfinance as yf
-        
-        req = urllib.request.Request(
-            "https://query1.finance.yahoo.com/v1/finance/trending/US",
-            headers={"User-Agent": "Mozilla/5.0"}
-        )
-        ctx = ssl._create_unverified_context()
-        with urllib.request.urlopen(req, context=ctx) as r:
-            data = json.loads(r.read().decode('utf-8'))
-            symbols = [q['symbol'] for q in data['finance']['result'][0]['quotes']][:10]
-            
+
+        resp = safe_http_get("https://query1.finance.yahoo.com/v1/finance/trending/US", timeout=10.0)
+        payload = resp.json()
+        symbols = [q["symbol"] for q in payload["finance"]["result"][0]["quotes"]][:10]
+
         res = []
         for symbol in symbols:
             try:
                 t = yf.Ticker(symbol)
                 info = t.fast_info
-                price = info.get('lastPrice') or 0.0
-                prev_close = info.get('previousClose') or price
+                price = info.get("lastPrice") or 0.0
+                prev_close = info.get("previousClose") or price
                 change = price - prev_close
                 change_percent = (change / prev_close * 100) if prev_close else 0.0
-                
                 name = symbol
                 try:
-                    name = t.info.get('shortName') or t.info.get('longName') or symbol
+                    name = t.info.get("shortName") or t.info.get("longName") or symbol
                 except Exception:
                     pass
-                
                 res.append({
                     "symbol": symbol,
                     "name": name,
                     "price": price,
                     "change": change,
                     "change_percent": change_percent,
-                    "market_cap": f"${info.get('marketCap')/1e9:.2f}B" if info.get('marketCap') else "N/A",
-                    "volume": f"{info.get('lastVolume')/1e6:.2f}M" if info.get('lastVolume') else "N/A"
+                    "market_cap": f"${info.get('marketCap')/1e9:.2f}B" if info.get("marketCap") else "N/A",
+                    "volume": f"{info.get('lastVolume')/1e6:.2f}M" if info.get("lastVolume") else "N/A",
                 })
             except Exception:
                 res.append({
-                    "symbol": symbol,
-                    "name": symbol,
-                    "price": 0.0,
-                    "change": 0.0,
-                    "change_percent": 0.0,
-                    "market_cap": "N/A",
-                    "volume": "N/A"
+                    "symbol": symbol, "name": symbol, "price": 0.0,
+                    "change": 0.0, "change_percent": 0.0, "market_cap": "N/A", "volume": "N/A",
                 })
         return {"status": "success", "data": res}
-    except Exception as e:
+    except Exception as exc:
+        logger.error("Failed to fetch trending tickers: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to fetch trending tickers.")
+
 
 @app.get("/api/market-trends/gainers")
 async def get_top_gainers():
-    """Fetches day gainers from Yahoo Finance screener endpoint."""
+    """Fetches day gainers from Yahoo Finance screener over TLS-verified HTTPS."""
     try:
-        import urllib.request
-        import ssl
-        import json
-        
-        req = urllib.request.Request(
+        resp = safe_http_get(
             "https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?formatted=true&scrIds=day_gainers",
-            headers={"User-Agent": "Mozilla/5.0"}
+            timeout=10.0,
         )
-        ctx = ssl._create_unverified_context()
-        with urllib.request.urlopen(req, context=ctx) as r:
-            data = json.loads(r.read().decode('utf-8'))
-            quotes = data['finance']['result'][0].get('quotes', [])
-            
-        res = []
-        for q in quotes[:10]:
-            res.append({
+        quotes = resp.json()["finance"]["result"][0].get("quotes", [])
+        res = [
+            {
                 "symbol": q.get("symbol"),
                 "name": q.get("shortName") or q.get("longName") or q.get("symbol"),
                 "price": q.get("regularMarketPrice", {}).get("raw", 0.0),
                 "change": q.get("regularMarketChange", {}).get("raw", 0.0),
                 "change_percent": q.get("regularMarketChangePercent", {}).get("raw", 0.0),
                 "market_cap": q.get("marketCap", {}).get("fmt", "N/A"),
-                "volume": q.get("regularMarketVolume", {}).get("fmt", "N/A")
-            })
+                "volume": q.get("regularMarketVolume", {}).get("fmt", "N/A"),
+            }
+            for q in quotes[:10]
+        ]
         return {"status": "success", "data": res}
-    except Exception as e:
+    except Exception as exc:
+        logger.error("Failed to fetch top gainers: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to fetch top gainers.")
+
 
 @app.get("/api/market-vix-analysis")
 async def get_market_vix_analysis():
-    """Fetches VIX and S&P 500 data, performs market risk assessment, and computes drawdown boundaries."""
+    """Fetches VIX and S&P 500 data, performs risk assessment, and computes drawdown boundaries."""
     try:
         import yfinance as yf
-        import math
-        from datetime import datetime
-        
-        # 1. Fetch VIX data
-        vix = yf.Ticker("^VIX")
-        vix_hist = vix.history(period="30d")
+
+        vix_hist = yf.Ticker("^VIX").history(period="30d")
         if vix_hist.empty:
-            raise HTTPException(status_code=404, detail="Failed to fetch VIX historical data")
-            
+            raise HTTPException(status_code=404, detail="Failed to fetch VIX historical data.")
+
         current_vix = float(vix_hist["Close"].iloc[-1])
-        prev_vix = float(vix_hist["Close"].iloc[-2])
+        prev_vix = float(vix_hist["Close"].iloc[-2]) if len(vix_hist) >= 2 else current_vix
         vix_change = current_vix - prev_vix
         vix_change_pct = (vix_change / prev_vix * 100) if prev_vix else 0.0
-        
-        # Compute VIX 20-day SMA
         vix_sma_20 = float(vix_hist["Close"].tail(20).mean())
-        
-        # 2. Fetch S&P 500 data
-        sp500 = yf.Ticker("^GSPC")
-        sp500_hist = sp500.history(period="2d")
-        current_sp = 0.0
-        sp_change = 0.0
-        sp_change_pct = 0.0
+
+        sp500_hist = yf.Ticker("^GSPC").history(period="2d")
+        current_sp = sp_change = sp_change_pct = 0.0
         if not sp500_hist.empty:
             current_sp = float(sp500_hist["Close"].iloc[-1])
             if len(sp500_hist) >= 2:
                 prev_sp = float(sp500_hist["Close"].iloc[-2])
                 sp_change = current_sp - prev_sp
                 sp_change_pct = (sp_change / prev_sp * 100) if prev_sp else 0.0
-                
-        # 3. Perform Market Risk Assessment
-        # Divide by sqrt(12) to calculate expected 30-day range
+
         sqrt_12 = math.sqrt(12.0)
-        expected_low_pct_1sd = - (current_vix / sqrt_12)
-        expected_low_pct_2sd = - (current_vix * 2.0 / sqrt_12)
-        
-        # Determine Fear Classification
+        expected_low_pct_1sd = -(current_vix / sqrt_12)
+        expected_low_pct_2sd = -(current_vix * 2.0 / sqrt_12)
+
         if current_vix < 12.0:
-            fear_level = "Extreme Complacency"
-            color_theme = "cyan"
-            fear_desc = "VIX is extremely low. The market is highly complacent, which historically can precede local S&P 500 peaks."
+            fear_level, color_theme = "Extreme Complacency", "cyan"
+            fear_desc = "VIX is extremely low. Market complacency can precede short-term pullbacks."
         elif current_vix < 20.0:
-            fear_level = "Low to Moderate Fear"
-            color_theme = "emerald"
-            fear_desc = "VIX is within normal historical ranges. Market conditions are stable, supportive of standard long-term trend."
+            fear_level, color_theme = "Low to Moderate Fear", "emerald"
+            fear_desc = "VIX is within normal historical ranges, supportive of standard trend continuation."
         elif current_vix < 30.0:
-            fear_level = "Elevated Fear"
-            color_theme = "amber"
-            fear_desc = "VIX is elevated. Market uncertainty is high, suggesting potential short-term corrections or volatility spikes."
+            fear_level, color_theme = "Elevated Fear", "amber"
+            fear_desc = "VIX is elevated. Uncertainty is high; favor defined-risk option spreads."
         else:
-            fear_level = "Panic & Capitulation"
-            color_theme = "rose"
-            fear_desc = "VIX is in extreme panic territory. Heavy downside sell-offs are occurring. Historically, this panic represents long-term capitulation buying opportunities."
-            
-        # Determine Market Direction/Trend Sentiment
+            fear_level, color_theme = "Panic & Capitulation", "rose"
+            fear_desc = "VIX is in extreme panic territory. Historically offers contrarian long-term entries for quality compounders."
+
         if current_vix > vix_sma_20:
             if current_vix > 20.0:
                 market_bias = "Risk-Off / Short-Term Bearish"
-                bias_desc = "VIX is rising above its 20-day average and exceeds the threshold of 20, indicating increasing market hedging and short-term downside bias."
+                bias_desc = "VIX is rising above its 20-day average and above 20, signaling active downside hedging."
             else:
                 market_bias = "Caution / Rising Volatility"
-                bias_desc = "VIX is low but starting to climb above its 20-day trend. Keep an eye on potential volatility breakouts."
+                bias_desc = "VIX is climbing above its 20-day trend; monitor for volatility expansion."
         else:
             if current_vix > 20.0:
                 market_bias = "Elevated Risk / Consolidating"
-                bias_desc = "VIX remains above 20 but is trending lower relative to its 20-day SMA, indicating potential market stabilization."
+                bias_desc = "VIX remains above 20 but is trending below its 20-day SMA, signaling stabilization."
             else:
                 market_bias = "Risk-On / Strong Bullish Trend"
-                bias_desc = "VIX is low and trading below its 20-day average. Implied volatility is shrinking, supporting a stable market uptrend."
-                
+                bias_desc = "VIX is low and below its 20-day average, supporting a stable uptrend."
+
         return {
             "status": "success",
             "data": {
@@ -386,23 +538,47 @@ async def get_market_vix_analysis():
                 "fear_desc": fear_desc,
                 "market_bias": market_bias,
                 "bias_desc": bias_desc,
-                "last_updated": datetime.now().isoformat()
-            }
+                "last_updated": datetime.now(timezone.utc).isoformat(),
+            },
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch market VIX analysis: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Failed to fetch VIX analysis: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to fetch market VIX analysis.")
+
 
 @app.get("/api/health")
 async def health_check():
-    """Simple API health check endpoint."""
+    """Health check endpoint with live SQLite footprint, Macro Regime, and Gemini token-saving stats."""
+    macro = get_macro_state()
     return {
         "status": "healthy",
         "scheduler_running": scheduler.running,
-        "database_connected": True
+        "database_connected": True,
+        "db_stats": get_db_size_stats(),
+        "macro_regime": macro.get("regime") if macro else "Pending Sync",
+        "gemini_usage": get_gemini_usage_stats(),
     }
-from fastapi.staticfiles import StaticFiles
 
-# Serve static frontend files (must be mounted after API paths)
+
+# Serve index.html with a per-request cryptographic CSP nonce for boot.js (zero 'unsafe-inline')
 FRONTEND_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend")
+
+
+@app.get("/", include_in_schema=False)
+@app.get("/index.html", include_in_schema=False)
+async def serve_index(request: Request):
+    index_file = os.path.join(FRONTEND_PATH, "index.html")
+    if not os.path.exists(index_file):
+        raise HTTPException(status_code=404, detail="Frontend index not found.")
+    with open(index_file, "r", encoding="utf-8") as fh:
+        html = fh.read()
+    nonce = getattr(request.state, "csp_nonce", "")
+    html = html.replace("__CSP_NONCE__", nonce)
+    return Response(content=html, media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
+
+
+# Serve remaining static frontend assets (must be mounted after API & root routes)
 if os.path.exists(FRONTEND_PATH):
-    app.mount("/", StaticFiles(directory=FRONTEND_PATH, html=True), name="frontend")
+    app.mount("/", StaticFiles(directory=FRONTEND_PATH, html=False), name="frontend")
